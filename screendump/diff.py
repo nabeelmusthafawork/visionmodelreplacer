@@ -6,8 +6,10 @@ user inputs (clicks, typing, shortcut keys) had a visual effect on the screen.
 
 from __future__ import annotations
 
-import cv2
-import numpy as np
+from screendump._lazy import lazy
+
+cv2 = lazy("cv2")
+np = lazy("numpy")
 
 
 def compute_region_diff(

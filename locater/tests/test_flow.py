@@ -59,3 +59,64 @@ def test_find_desktop_app():
         assert "brave" in app.lower()
 
 
+
+
+def test_parse_open_and_type_into():
+    from locater.flow import parse_step_string
+
+    s = parse_step_string("open:linkedin.com/feed/")
+    assert s["action"] == "nav" and s["newtab"] and s["url"] == "linkedin.com/feed/"
+    t = parse_step_string("type:Hello, world,into=Start a post")
+    assert t["text"] == "Hello, world" and t["into"] == "Start a post"
+    c = parse_step_string("click:text=Post,confirm=true")
+    assert c["confirm"] is True
+
+
+def test_click_irreversible_requires_confirm():
+    import pytest
+    from locater.flow import _IRREVERSIBLE
+
+    assert "post" in _IRREVERSIBLE
+    from locater.flow import FlowExecutor
+
+    ex = FlowExecutor.__new__(FlowExecutor)
+    ex.default_window = None
+    with pytest.raises(RuntimeError, match="confirm=true"):
+        ex.execute_step({"action": "click", "text": "Post"})
+
+
+def test_resolve_area_names_pixels_and_fractions():
+    from locater.flow import resolve_area
+
+    assert resolve_area("right", 1920, 1080) == (960, 0, 1920, 1080)
+    assert resolve_area("top-left", 1920, 1080) == (0, 0, 960, 540)
+    assert resolve_area("100:200:300:400", 1920, 1080) == (100, 200, 300, 400)
+    assert resolve_area("0:0:0.5:0.5", 1920, 1080) == (0, 0, 960, 540)
+
+
+def test_fresh_frame_reused_until_an_acting_step_dirties_it():
+    import numpy as np
+    from locater.flow import FlowExecutor
+
+    ex = FlowExecutor.__new__(FlowExecutor)
+    ex.last_frame, ex.baseline = None, None
+    ex._dirty, ex._frame_time, ex._in_wait = True, 0.0, False
+    captures = []
+
+    def fake_capture():
+        import time
+
+        captures.append(1)
+        ex.last_frame = np.zeros((4, 4, 3), np.uint8)
+        ex._frame_time = time.perf_counter()
+        ex._dirty = False
+        return ex.last_frame
+
+    ex.get_frame = fake_capture
+    ex.fresh_frame()
+    ex.fresh_frame()
+    ex.fresh_frame()
+    assert len(captures) == 1          # shared by consecutive searches
+    ex._dirty = True                   # an acting step ran
+    ex.fresh_frame()
+    assert len(captures) == 2

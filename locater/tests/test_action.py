@@ -25,3 +25,12 @@ def test_visual_diff_typing_simulation():
     res = compute_region_diff(img_before, img_after, region=box)
     assert res["changed"] is True
     assert res["changed_pixels"] > 0
+
+
+def test_scroll_passes_negative_delta_after_double_dash(monkeypatch):
+    from locater import action
+
+    calls = []
+    monkeypatch.setattr(action, "_ydotool", lambda *a: calls.append(a))
+    action.scroll(-7)
+    assert calls == [("mousemove", "-w", "--", "0", "-7")]

@@ -7,8 +7,10 @@ import json
 import sys
 from pathlib import Path
 
-import cv2
-import numpy as np
+from screendump._lazy import lazy
+
+cv2 = lazy("cv2")
+np = lazy("numpy")
 
 from locater import match
 from locater.capture import capture_screen
@@ -290,6 +292,7 @@ def main(argv: list[str] | None = None) -> int:
             psm=args.psm,
             min_conf=args.min_conf,
             max_n=args.max,
+            fast=args.fast,
         )
 
     # Auto-scroll loop if not found and scroll_until requested
@@ -326,6 +329,7 @@ def main(argv: list[str] | None = None) -> int:
                     psm=args.psm,
                     min_conf=args.min_conf,
                     max_n=args.max,
+                    fast=args.fast,
                 )
             if matches:
                 break

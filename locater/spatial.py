@@ -9,8 +9,10 @@ Allows locating input boxes, buttons, or indicators relative to text labels:
 
 from __future__ import annotations
 
-import cv2
-import numpy as np
+from screendump._lazy import lazy
+
+cv2 = lazy("cv2")
+np = lazy("numpy")
 
 from locater import match
 from screendump import vision

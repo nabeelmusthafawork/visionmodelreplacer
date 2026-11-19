@@ -8,7 +8,6 @@ output path to force a specific tool.
 
 from __future__ import annotations
 
-import glob
 import os
 import shlex
 import shutil
@@ -74,15 +73,16 @@ def _portal_capture(out: str, deadline: float) -> bool:
     a new request while a previous one is still in flight ("ongoing
     operation"), so on no-show we settle briefly and retry.
     """
-    def newest_pic() -> tuple[float, str] | None:
-        best = None
-        for path in glob.glob(str(Path.home() / "Pictures" / "Screenshot-*.png")):
-            key = (Path(path).stat().st_mtime, path)
-            if best is None or key > best:
-                best = key
-        return best
+    pics_dir = Path.home() / "Pictures"
 
-    before = newest_pic()
+    def shots() -> set[str]:
+        try:
+            with os.scandir(pics_dir) as it:
+                return {e.name for e in it if e.name.startswith("Screenshot-")}
+        except OSError:
+            return set()
+
+    before = shots()
     while time.monotonic() < deadline:
         try:
             subprocess.run(
@@ -98,21 +98,24 @@ def _portal_capture(out: str, deadline: float) -> bool:
             return False
 
         wait_until = min(time.monotonic() + 8, deadline)
-        prev_size = -1
         while time.monotonic() < wait_until:
-            now = newest_pic()
-            if now is not None and now != before:
-                size = Path(now[1]).stat().st_size
-                # the shell creates the file empty and fills it in; only
-                # accept it once its size has settled to a nonzero value
-                if size > 0 and size == prev_size:
+            new = shots() - before
+            for name in new:
+                path = pics_dir / name
+                try:
+                    data = path.read_bytes()
+                except OSError:
+                    continue
+                # the shell creates the file empty and fills it in; a PNG is
+                # complete once its IEND chunk (12 bytes) is at the end
+                if data[-8:-4] == b"IEND":
                     try:
-                        shutil.copy2(now[1], out)
-                    except OSError:
-                        return False
+                        Path(out).write_bytes(data)
+                    finally:
+                        # we created this file; don't litter ~/Pictures
+                        path.unlink(missing_ok=True)
                     return True
-                prev_size = size
-            time.sleep(0.3)
+            time.sleep(0.01)
         time.sleep(5)  # let any in-flight capture finish before retrying
     return False
 

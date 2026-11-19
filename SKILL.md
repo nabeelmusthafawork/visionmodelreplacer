@@ -34,10 +34,22 @@ The `flow` pipeline supports full desktop interaction across arbitrary applicati
 | `double_click:<text/coords>` | Double clicks to open folders, launch desktop icons | `double_click:text=Documents`, `double_click:x=200,y=150` |
 | `drag:x1,y1->x2,y2` | Drags mouse from source to destination | `drag:200,150->500,400` (drag files or sliders) |
 | `hotkey:<combo>` | Sends system hotkey combinations | `hotkey:ctrl+shift+p`, `hotkey:alt+f4`, `hotkey:super` |
+| `open:<url>` | New tab + URL + Enter, waits until the page repaints via the default browser's launcher, so it raises the browser itself; no focus step needed | `open:linkedin.com/feed/` |
+| `type:<text>,into=<label>` | Clicks the field labelled `<label>` then types (no separate click step) | `type:Hello,into=Start a post` |
 | `type:<text>` | Types text (optional `enter=true`, `verify=true`) | `type:cargo build,enter=true`, `type:nano file.txt` |
 | `wait:<text>` | Polls local frame until target text appears | `wait:text=Build finished,timeout=10.0` |
 | `wait_change` | Polls local frame until screen pixels change | `wait_change:timeout=5.0` (waits for dialog to open) |
 | `assert:<text>` | Verifies required text exists, fails flow if not | `assert:text=Success` |
+
+---
+
+**Focus:** `focus:<title|app>` uses the optional `extension/windowctl@visionmodelreplacer` GNOME extension (`extension/install.sh`, then log out/in once) for exact Wayland window activation, and falls back to OCR/click strategies when it isn't loaded.
+
+**Area hints (big speedup):** any step that searches text (`click`, `wait`, `assert`, `type...,into=`) accepts `in=<area>` so OCR only reads that part of the screen: a name (`left`, `right`, `top`, `bottom`, `top-left`, `top-right`, `bottom-left`, `bottom-right`, `center`, `topbar`) or `x1:y1:x2:y2` in pixels or fractions. Example: `click:text=Start a post,in=left`. Searching only the left half took a text assert from 4.4s to 1.9s. Works for any app, not just browsers.
+
+**One OCR per screen state:** consecutive search steps (`assert`, `wait`, `click:text=`, `type...,into=`) reuse the same captured frame and OCR results until an acting step (click, key, type, scroll, nav...) runs or 3s pass. Four back-to-back searches cost one OCR (about 2s) instead of four.
+
+**Safety:** `click:text=` on labels like Post / Send / Submit / Delete / Pay is refused unless you add `confirm=true`, so a flow can't publish or send by accident. `type` never presses Enter unless `enter=true`.
 
 ---
 

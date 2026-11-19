@@ -1,0 +1,7 @@
+{
+  "uuid": "windowctl@visionmodelreplacer",
+  "name": "Window Control (visionmodelreplacer)",
+  "description": "D-Bus API to list and focus windows on Wayland: org.visionmodelreplacer.WindowCtl",
+  "shell-version": ["48", "49", "50"],
+  "version-name": "1.0"
+}

@@ -9,8 +9,10 @@ Instead of running full-screen OCR on 2M pixels (8-10s), targeted OCR:
 
 from __future__ import annotations
 
-import cv2
-import numpy as np
+from screendump._lazy import lazy
+
+cv2 = lazy("cv2")
+np = lazy("numpy")
 
 from screendump import ocr, vision
 
@@ -85,11 +87,13 @@ def extract_targeted_lines(
     )
     big = cv2.resize(padded, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
 
-    ok, buf = cv2.imencode(".png", big)
-    if not ok:
-        return []
-
-    raw_words = ocr.ocr_words(buf.tobytes(), psm=psm, min_conf=min_conf)
+    raw_words = ocr.ocr_words(big, psm=psm, min_conf=min_conf)
+    if not raw_words:
+        # Fallback segmentation modes often recover text on dense UI strips.
+        for fallback_psm in (7, 11, 4):
+            raw_words = ocr.ocr_words(big, psm=fallback_psm, min_conf=max(10.0, min_conf * 0.7))
+            if raw_words:
+                break
     if not raw_words:
         return []
 
@@ -119,4 +123,6 @@ def extract_targeted_lines(
                 break
 
     splits = [r.x for r in regions if r.kind == "window" and r.x > 0]
+    from screendump import layout
+    remapped_words = [w for w in remapped_words if layout._wordy(w.text)]
     return ocr.group_lines(remapped_words, splits=splits)

@@ -16,8 +16,10 @@ import time
 from pathlib import Path
 from typing import Any
 
-import cv2
-import numpy as np
+from screendump._lazy import lazy
+
+cv2 = lazy("cv2")
+np = lazy("numpy")
 
 from locater import action, match
 from screendump import capture, dump
@@ -132,18 +134,57 @@ class VisionDaemon:
             ascii_chars = req.get("ascii", False)
             psm = req.get("psm", 11)
             min_conf = req.get("min_conf", 30.0)
-            res = dump.dump_image(
-                bgr,
-                is_json=is_json,
-                fast=fast,
-                targeted=targeted,
-                mode=mode,
-                window=window,
-                ascii_chars=ascii_chars,
-                psm=psm,
-                min_conf=min_conf,
-            )
+            prev_tiny = os.environ.get("VMR_TINY")
+            prev_ultra = os.environ.get("VMR_ULTRA")
+            if req.get("tiny"):
+                os.environ["VMR_TINY"] = "1"
+            else:
+                os.environ.pop("VMR_TINY", None)
+            if req.get("ultra"):
+                os.environ["VMR_ULTRA"] = "1"
+            else:
+                os.environ.pop("VMR_ULTRA", None)
+            try:
+                res = dump.dump_image(
+                    bgr,
+                    is_json=is_json,
+                    fast=fast,
+                    targeted=targeted,
+                    mode=mode,
+                    window=window,
+                    ascii_chars=ascii_chars,
+                    psm=psm,
+                    min_conf=min_conf,
+                )
+            finally:
+                for key, prev in (("VMR_TINY", prev_tiny), ("VMR_ULTRA", prev_ultra)):
+                    if prev is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = prev
             return {"ok": True, "result": res}
+
+        if cmd == "flow":
+            from locater.flow import FlowExecutor
+            ex = FlowExecutor(default_window=req.get("window"))
+            result = ex.run_flow(
+                req.get("steps", []),
+                post_dump=bool(req.get("post_dump", False)),
+                budget=req.get("budget"),
+            )
+            out = {"ok": True, "result": result}
+            if req.get("replan_context") and not result.get("ok"):
+                try:
+                    bgr = ex.fresh_frame()
+                    text = dump.dump_image(
+                        bgr, is_json=False, mode="targeted", window=req.get("window")
+                    )
+                    out["context"] = " | ".join(
+                        line.strip() for line in text.splitlines() if line.strip()
+                    )[:500]
+                except Exception:
+                    pass
+            return out
 
         if cmd == "locate":
             raw = capture.capture_screen()
@@ -203,6 +244,7 @@ class VisionDaemon:
                     psm=req.get("psm", 11),
                     min_conf=req.get("min_conf", 30.0),
                     max_n=req.get("max"),
+                    fast=req.get("fast", False),
                 )
 
             action_res = None
@@ -316,15 +358,29 @@ def main(argv: list[str] | None = None) -> int:
         description="visionmodelreplacer background daemon service",
     )
     sub = parser.add_subparsers(dest="command")
-    sub.add_parser("start", help="start the daemon in foreground")
+    start_p = sub.add_parser("start", help="start the daemon")
+    start_p.add_argument("--background", action="store_true", help="fork into background")
     sub.add_parser("stop", help="stop the running daemon")
     sub.add_parser("status", help="check daemon status")
+    sub.add_parser("ensure", help="start the daemon in background if it is not running")
     sub.add_parser("ping", help="ping daemon")
+    sub.add_parser("capabilities", help="print available runtime dependencies")
     args = parser.parse_args(argv)
 
     sp = get_socket_path()
 
     if args.command in (None, "start"):
+        if getattr(args, "background", False):
+            import os as _os
+            pid = _os.fork()
+            if pid > 0:
+                print(f"visiond: started background pid {pid}")
+                return 0
+            _os.setsid()
+            devnull = open(_os.devnull, "r+b")
+            _os.dup2(devnull.fileno(), 0)
+            _os.dup2(devnull.fileno(), 1)
+            _os.dup2(devnull.fileno(), 2)
         daemon = VisionDaemon(sp)
         try:
             daemon.start()
@@ -355,8 +411,40 @@ def main(argv: list[str] | None = None) -> int:
             print("visiond: inactive")
             return 1
 
+    if args.command == "ensure":
+        if VisionDaemon.ping():
+            print("visiond: already running")
+            return 0
+        import os as _os
+        pid = _os.fork()
+        if pid == 0:
+            _os.setsid()
+            devnull = open(_os.devnull, "r+b")
+            _os.dup2(devnull.fileno(), 0)
+            _os.dup2(devnull.fileno(), 1)
+            _os.dup2(devnull.fileno(), 2)
+            _os.execv(sys.executable, [sys.executable, "-m", "screendump.daemon", "start"])
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            if VisionDaemon.ping():
+                print("visiond: started")
+                return 0
+            time.sleep(0.1)
+        print("visiond: failed to start", file=sys.stderr)
+        return 1
+
+    if args.command == "capabilities":
+        import json, os, shutil
+        deps = {}
+        for tool in ("tesseract", "ydotool", "grim", "scrot", "maim", "import", "gdbus", "wmctrl", "xdotool"):
+            deps[tool] = shutil.which(tool) is not None
+        deps["vtype"] = os.path.exists(os.path.expanduser("~/.local/bin/vtype"))
+        print(json.dumps({"socket": str(get_socket_path()), "dependencies": deps}, indent=2))
+        return 0
+
     return 0
 
 
 if __name__ == "__main__":
+
     raise SystemExit(main())

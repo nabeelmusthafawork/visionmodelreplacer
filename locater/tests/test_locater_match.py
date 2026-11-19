@@ -144,3 +144,21 @@ if __name__ == "__main__":
         fn()
         print(f"PASS {name}")
     print("ALL TESTS PASSED")
+
+
+def test_fuzzy_multiword_requires_every_word():
+    from locater.match import fuzzy_score
+
+    assert fuzzy_score("Search Wikipedia", "Search Wikipedia") > 0.95
+    assert fuzzy_score("Search Wikipedia", "Seareh Wikipedia") > 0.8
+    assert fuzzy_score("Search Wikipedia", "Search results for linux kernel") < 0.7
+
+
+def test_best_span_clicks_the_matched_words_not_the_line_centre():
+    from locater.match import best_span
+    from screendump.ocr import Line, Word
+
+    ws = tuple(Word(t, 100 * i, 10, 80, 12, 90.0) for i, t in enumerate("alpha beta gamma delta".split()))
+    line = Line("alpha beta gamma delta", 0, 10, 380, 12, 90.0, ws)
+    _, (x, y, w, h), _ = best_span("beta gamma", line)
+    assert (x, w) == (100, 180)

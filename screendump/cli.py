@@ -8,8 +8,10 @@ import shutil
 import sys
 from pathlib import Path
 
-import cv2
-import numpy as np
+from screendump._lazy import lazy
+
+cv2 = lazy("cv2")
+np = lazy("numpy")
 
 from screendump import capture, layout, ocr, render, semantic, vision
 
@@ -31,7 +33,7 @@ def _ocr_all(
 ) -> list[ocr.Line]:
     """OCR the full image, plus an inverted pass for dark filled buttons."""
     splits = [r.x for r in regions if r.kind == "window" and r.x > 0]
-    words = ocr.ocr_words(_png_bytes(bgr), psm=psm, min_conf=min_conf)
+    words = ocr.ocr_words(bgr, psm=psm, min_conf=min_conf)
     lines = ocr.group_lines(words, splits=splits)
 
     for r in regions:
@@ -50,7 +52,7 @@ def _ocr_all(
         if crop.size == 0:
             continue
         inverted = cv2.bitwise_not(crop)
-        extra = ocr.ocr_lines(_png_bytes(inverted), psm=psm, min_conf=min_conf * 0.8)
+        extra = ocr.ocr_lines(inverted, psm=psm, min_conf=min_conf * 0.8)
         for line in extra:
             lines.append(
                 ocr.Line(
@@ -84,7 +86,7 @@ def _ocr_all(
         if crop.size == 0:
             continue
         big = cv2.resize(crop, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
-        extra = ocr.ocr_lines(_png_bytes(big), psm=7, min_conf=20)
+        extra = ocr.ocr_lines(big, psm=7, min_conf=20)
         for line in extra:
             lines.append(
                 ocr.Line(
@@ -111,7 +113,7 @@ def _ocr_all(
             best: list[ocr.Line] = []
             for crop in (top, cv2.bitwise_not(top)):
                 big = cv2.resize(crop, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
-                extra = ocr.ocr_lines(_png_bytes(big), psm=7, min_conf=18)
+                extra = ocr.ocr_lines(big, psm=7, min_conf=18)
                 if sum(layout._wordy(l.text) for l in extra) > sum(layout._wordy(l.text) for l in best):
                     best = extra
             for line in best:
@@ -148,6 +150,8 @@ def _overlap(a, b) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    import time as _t
+    _t0 = _t.perf_counter()
     parser = argparse.ArgumentParser(
         prog="screendump",
         description="Convert a screenshot into a text-based UI representation",
@@ -194,8 +198,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--min-conf", type=float, default=30.0, help="minimum OCR confidence (default: 30)")
     parser.add_argument("--out", help="write the text representation to a file instead of stdout")
     parser.add_argument("--debug", help="write detected boxes JSON + annotated image (base name)", metavar="PREFIX")
+    parser.add_argument("--time", action="store_true", help="print elapsed time to stderr")
+    parser.add_argument("--tiny", action="store_true", help="ESP32-class tiny profile (4x downsample, no OCR)")
+    parser.add_argument("--ultra", action="store_true", help="fast low-resource profile (2x downsample, no OCR)")
     args = parser.parse_args(argv)
 
+    if args.tiny:
+        import os
+        os.environ["VMR_TINY"] = "1"
+    if args.ultra:
+        import os
+        os.environ["VMR_ULTRA"] = "1"
     if args.screenshot and args.image:
         raise SystemExit("error: give either --screenshot or an image path, not both")
 
@@ -239,6 +252,8 @@ def main(argv: list[str] | None = None) -> int:
             "ascii": args.ascii,
             "psm": args.psm,
             "min_conf": args.min_conf,
+            "tiny": args.tiny,
+            "ultra": args.ultra,
         })
         if resp and resp.get("ok"):
             res = resp["result"]
@@ -247,6 +262,8 @@ def main(argv: list[str] | None = None) -> int:
                 Path(args.out).write_text(output + "\n")
             else:
                 print(output)
+            if args.time:
+                print(f"elapsed: {_t.perf_counter() - _t0:.3f}s", file=sys.stderr)
             return 0
 
     if args.image:
@@ -285,6 +302,8 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.debug + ".json").write_text(json.dumps(json_debug, indent=2))
         cv2.imwrite(args.debug + ".png", debug["annotated"])
 
+    if args.time:
+        print(f"elapsed: {_t.perf_counter() - _t0:.3f}s", file=sys.stderr)
     output = json.dumps(result, indent=2) if args.json else str(result)
     if action_info and not args.json:
         output = f"-> action: {action_info}\n" + output

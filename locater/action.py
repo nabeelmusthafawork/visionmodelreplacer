@@ -15,9 +15,23 @@ from typing import Any
 from screendump.capture import capture_screen
 from screendump.diff import verify_text_input
 
-_DIV = 2  # ydotool coordinates scaling factor on Wayland
+_DIV = int(os.environ.get("YDOTOOL_SCALE", "2"))  # ydotool coords scaling factor on Wayland
 _VTYPE = os.path.expanduser("~/.local/bin/vtype")
-_SOCKET = os.environ.get("YDOTOOL_SOCKET", "/run/ydotool/.ydotool_socket")
+
+
+def _find_socket() -> str:
+    env = os.environ.get("YDOTOOL_SOCKET")
+    if env:
+        return env
+    candidates = (
+        f"/run/user/{os.getuid()}/.ydotool_socket",  # systemd user service
+        "/run/ydotool/.ydotool_socket",
+        "/tmp/.ydotool_socket",
+    )
+    return next((c for c in candidates if os.path.exists(c)), candidates[1])
+
+
+_SOCKET = _find_socket()
 
 BUTTONS = {
     "left": "0xC0",
@@ -106,7 +120,7 @@ def launch_app(command: str) -> None:
 
 def scroll(dy: int = -5) -> None:
     """Scroll mouse wheel (e.g. dy=-5 for scroll down, dy=+5 for scroll up)."""
-    _ydotool("mousemove", "-w", "-y", str(dy))
+    _ydotool("mousemove", "-w", "--", "0", str(dy))  # "--": negative dy is not an option
 
 
 def type_text(
@@ -160,3 +174,29 @@ def press_key(combo: str) -> None:
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(f"key combo failed ({exc.returncode}): {exc.stderr}") from exc
+
+
+def open_url(url: str) -> bool:
+    """Open ``url`` in the default browser's running session and raise it.
+
+    Uses the browser's .desktop launcher (gtk-launch), which carries a Wayland
+    activation token, so the window really comes to the front.
+    """
+    if not shutil.which("gtk-launch") or not shutil.which("xdg-settings"):
+        return False
+    if "://" not in url and not url.startswith("about:"):
+        url = "https://" + url
+    try:
+        desktop = subprocess.run(
+            ["xdg-settings", "get", "default-web-browser"],
+            capture_output=True, text=True, timeout=3,
+        ).stdout.strip()
+        if not desktop:
+            return False
+        subprocess.run(
+            ["gtk-launch", desktop.removesuffix(".desktop"), url],
+            check=True, capture_output=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True

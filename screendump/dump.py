@@ -10,8 +10,10 @@ import json
 import shutil
 from typing import Any
 
-import cv2
-import numpy as np
+from screendump._lazy import lazy
+
+cv2 = lazy("cv2")
+np = lazy("numpy")
 
 from screendump import layout, ocr, render, semantic, vision
 
@@ -35,6 +37,13 @@ def dump_image(
     - window scoping: crops directly to requested window (W1, W2, or window title)
     - modes: 'auto' (smart targeted + window aware), 'targeted', 'fast', 'full'
     """
+    import os
+    tiny = os.environ.get("VMR_TINY") == "1"
+    ultra = os.environ.get("VMR_ULTRA") == "1"
+    if tiny:
+        bgr = cv2.resize(bgr, (max(1, bgr.shape[1] // 4), max(1, bgr.shape[0] // 4)), interpolation=cv2.INTER_AREA)
+    elif ultra:
+        bgr = cv2.resize(bgr, (max(1, bgr.shape[1] // 2), max(1, bgr.shape[0] // 2)), interpolation=cv2.INTER_AREA)
     img_h, img_w = bgr.shape[:2]
 
     # Resolve mode flag compatibility
@@ -80,15 +89,16 @@ def dump_image(
     # 1. Vision: partition detection and UI contour detection
     regions = vision.detect_regions(work_bgr, debug=debug)
 
-    # 2. OCR: text extraction based on resolved mode
-    if resolved_mode in ("targeted", "auto"):
+    # 2. OCR: text extraction based on resolved mode (skipped in tiny/ESP32 profile)
+    if tiny or ultra:
+        lines = []
+    elif resolved_mode in ("targeted", "auto"):
         from screendump import targeted_ocr
         lines = targeted_ocr.extract_targeted_lines(work_bgr, regions, min_conf=min_conf, psm=6)
     elif resolved_mode == "fast":
         # Fast mode: downsample 2x for global OCR (4x reduction in pixel area)
         small = cv2.resize(work_bgr, (max(1, cur_w // 2), max(1, cur_h // 2)), interpolation=cv2.INTER_AREA)
-        ok, buf = cv2.imencode(".png", small)
-        raw_words = ocr.ocr_words(buf.tobytes(), psm=psm, min_conf=min_conf * 0.9)
+        raw_words = ocr.ocr_words(small, psm=psm, min_conf=min_conf * 0.9)
         rescaled_words = [
             ocr.Word(text=w.text, x=w.x * 2, y=w.y * 2, w=w.w * 2, h=w.h * 2, conf=w.conf)
             for w in raw_words
@@ -98,8 +108,7 @@ def dump_image(
     else:
         # Full mode: standard deep multi-pass OCR
         splits = [r.x for r in regions if r.kind == "window" and r.x > 0]
-        ok, buf = cv2.imencode(".png", work_bgr)
-        words = ocr.ocr_words(buf.tobytes(), psm=psm, min_conf=min_conf)
+        words = ocr.ocr_words(work_bgr, psm=psm, min_conf=min_conf)
         lines = ocr.group_lines(words, splits=splits)
 
     # 3. Layout & Semantic tree

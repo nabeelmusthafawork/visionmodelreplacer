@@ -7,10 +7,13 @@ All returned bboxes and centers are absolute screen pixel coordinates
 from __future__ import annotations
 
 import difflib
+import time
 from dataclasses import dataclass, field
 
-import cv2
-import numpy as np
+from screendump._lazy import lazy
+
+cv2 = lazy("cv2")
+np = lazy("numpy")
 
 from screendump import ocr
 
@@ -194,7 +197,49 @@ def fuzzy_score(target: str, line: str) -> float:
     best = difflib.SequenceMatcher(None, t, ln).ratio()
     for i in range(len(ln) - len(t) + 1):
         best = max(best, difflib.SequenceMatcher(None, t, ln[i : i + len(t)]).ratio())
+    t_tokens, l_tokens = t.split(), ln.split()
+    if len(t_tokens) >= 2 and l_tokens:
+        # every word of a multi-word target must be present: a long line that
+        # merely resembles the target as a whole must not win ("Search
+        # Wikipedia" vs "Search results for ...")
+        coverage = sum(
+            max(difflib.SequenceMatcher(None, tt, lt).ratio() for lt in l_tokens)
+            for tt in t_tokens
+        ) / len(t_tokens)
+        best = min(best, coverage)
     return best
+
+
+def best_span(target: str, line: "ocr.Line") -> tuple[float, tuple[int, int, int, int], float]:
+    """Best match of ``target`` inside an OCR line, localised to its words.
+
+    Returns (ratio, bbox, confidence). Clicking the centre of the whole line
+    would miss when the target is only part of it, so slide a window of words
+    (target word count +-1) along the line and box just the winning run. The
+    whole line wins when it matches at least as well (target ~ entire line).
+    """
+    whole = (fuzzy_score(target, line.text), (line.x, line.y, line.w, line.h), line.conf)
+    words = line.words
+    k = max(1, len(_normalize(target).split()))
+    if len(words) <= k:
+        return whole
+    best = None  # (ratio, -words, bbox, conf): highest ratio, then tightest
+    for size in sorted({max(1, k - 1), k, k + 1}):
+        for i in range(len(words) - size + 1):
+            win = words[i : i + size]
+            ratio = fuzzy_score(target, " ".join(w.text for w in win))
+            key = (ratio, -size)
+            if best is None or key > best[0]:
+                x0 = min(w.x for w in win)
+                y0 = min(w.y for w in win)
+                x1 = max(w.x + w.w for w in win)
+                y1 = max(w.y + w.h for w in win)
+                best = (key, (x0, y0, x1 - x0, y1 - y0), sum(w.conf for w in win) / size)
+    # fuzzy_score() already credits a substring match, so the whole line scores
+    # as high as the span inside it; take the tight span unless it is clearly worse
+    if best is not None and best[0][0] >= whole[0] - 0.02:
+        return best[0][0], best[1], best[2]
+    return whole
 
 
 def _candidate(
@@ -215,6 +260,45 @@ def _candidate(
     )
 
 
+def _ocr_text_candidates(
+    crop_bgr: np.ndarray,
+    offset: tuple[int, int],
+    target: str,
+    psm: int,
+    min_conf: float,
+    fuzzy: float,
+    first_only: bool,
+    scale: float = 1.0,
+    deadline: float | None = None,
+) -> list[Candidate]:
+    ox, oy = offset
+    out: list[Candidate] = []
+    for _, words in ocr.ocr_word_batches(
+        crop_bgr, psm=psm, min_conf=min_conf, deadline=deadline
+    ):
+        if deadline is not None and time.perf_counter() > deadline:
+            break
+        strong = False
+        for line in ocr.group_lines(words):
+            ratio, (bx, by, bw, bh), conf = best_span(target, line)
+            if ratio < fuzzy:
+                continue
+            strong = strong or ratio >= 0.95
+            bx, by, bw, bh = (int(round(v * scale)) for v in (bx, by, bw, bh))
+            out.append(
+                Candidate(
+                    score=ratio * conf / 100.0,
+                    bbox=(bx + ox, by + oy, bw, bh),
+                    center=(int(round(bx + bw / 2 + ox)), int(round(by + bh / 2 + oy))),
+                    confidence=conf,
+                    criteria={"text": target, "matched": line.text},
+                )
+            )
+        if first_only and strong:
+            break
+    return out
+
+
 def text_candidates(
     crop_bgr: np.ndarray,
     offset: tuple[int, int],
@@ -222,28 +306,33 @@ def text_candidates(
     psm: int,
     min_conf: float,
     fuzzy: float,
+    first_only: bool = False,
+    fast: bool = False,
+    coarse_only: bool = False,
+    deadline: float | None = None,
 ) -> list[Candidate]:
-    """OCR the crop and return text candidates with score >= fuzzy."""
-    ok, buf = cv2.imencode(".png", crop_bgr)
-    if not ok:
-        return []
-    words = ocr.ocr_words(buf.tobytes(), psm=psm, min_conf=min_conf)
-    ox, oy = offset
-    out: list[Candidate] = []
-    for line in ocr.group_lines(words):
-        ratio = fuzzy_score(target, line.text)
-        if ratio < fuzzy:
-            continue
-        out.append(
-            Candidate(
-                score=ratio * line.conf / 100.0,
-                bbox=(line.x + ox, line.y + oy, line.w, line.h),
-                center=(int(round(line.cx + ox)), int(round(line.cy + oy))),
-                confidence=line.conf,
-                criteria={"text": target},
-            )
+    """OCR the crop and return text candidates with score >= fuzzy.
+
+    The crop is OCR'd in parallel bands; with ``first_only`` the search stops
+    as soon as a band holds a near-exact match instead of waiting for the rest.
+    ``fast`` tries a 2x downsampled pass first and only falls back to full
+    resolution when the coarse pass finds nothing.
+    """
+    if fast and crop_bgr.shape[1] > 320 and crop_bgr.shape[0] > 240:
+        # 0.75x keeps small UI text legible; 0.5x loses most of it.
+        sw = max(1, int(round(crop_bgr.shape[1] * 0.75)))
+        sh = max(1, int(round(crop_bgr.shape[0] * 0.75)))
+        small = cv2.resize(crop_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+        out = _ocr_text_candidates(
+            small, offset, target, psm, min_conf, fuzzy, first_only,
+            scale=crop_bgr.shape[1] / sw, deadline=deadline,
         )
-    return out
+        if out or coarse_only:
+            return out
+    return _ocr_text_candidates(
+        crop_bgr, offset, target, psm, min_conf, fuzzy, first_only,
+        deadline=deadline,
+    )
 
 
 def _iou(a: Candidate, b: Candidate) -> float:
@@ -320,6 +409,9 @@ def locate(
     psm: int = 11,
     min_conf: float = 30.0,
     max_n: int | None = None,
+    fast: bool = False,
+    coarse_only: bool = False,
+    deadline: float | None = None,
 ) -> tuple[list[Candidate], dict]:
     """Find matches for the given criteria inside the (clamped) region.
 
@@ -373,7 +465,13 @@ def locate(
     if text is not None:
         info["criteria"]["text"] = text
         try:
-            candidates.extend(text_candidates(crop, (x1, y1), text, psm, min_conf, fuzzy))
+            candidates.extend(text_candidates(
+                crop, (x1, y1), text, psm, min_conf, fuzzy,
+                first_only=(max_n == 1 and color is None and shape is None),
+                fast=fast,
+                coarse_only=coarse_only,
+                deadline=deadline,
+            ))
         except ocr.TesseractError as exc:
             info["ocr_error"] = str(exc)
 
