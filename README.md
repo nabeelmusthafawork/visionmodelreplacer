@@ -90,7 +90,9 @@ python -m venv .venv && source .venv/bin/activate
 pip install -e .
 ```
 
-Installed entry points: `screendump`, `locater`, `visiond`, `flow`.
+Installed entry points: `screendump`, `locater`, `visiond`, `flow`, `desktop`.
+
+`desktop` is the unified single-command CLI wrapper added in `litev4` (`0.2.0`), combining screen inspection, element lookup, window control, and chained `flow` actions.
 
 ### Verify the install
 

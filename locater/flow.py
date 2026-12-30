@@ -33,7 +33,7 @@ np = lazy("numpy")
 
 from locater import action, match, spatial, windows
 from locater.capture import capture_screen
-from screendump import dump, layout, vision
+from screendump import capture, dump, layout, vision
 from screendump.diff import compute_region_diff, find_dirty_rects
 
 
@@ -97,12 +97,105 @@ class FlowExecutor:
         self._region_cache_frame: np.ndarray | None = None
         self._match_cache: dict[tuple, Any] = {}
         self._match_cache_frame: np.ndarray | None = None
+        self._dump_cache: dict[str, Any] | None = None
+        self._dump_cache_frame: np.ndarray | None = None
         self._deadline: float | None = None
         self.execution_log: list[dict[str, Any]] = []
 
+    def _resolve_element_id(self, el_id: str, bgr: np.ndarray) -> tuple[int, int] | None:
+        """Resolve element ID (e.g. E1, E12) to its screen center coordinates."""
+        if self._dump_cache_frame is not bgr or self._dump_cache is None:
+            self._dump_cache = dump.dump_image(bgr, is_json=True, mode="auto")
+            self._dump_cache_frame = bgr
+        if not isinstance(self._dump_cache, dict):
+            return None
+        target_id = el_id.upper()
+        for el in self._dump_cache.get("elements", []):
+            if el.get("id") == target_id:
+                if "center" in el:
+                    return tuple(el["center"])
+                bx, by, bw, bh = el.get("bbox", [0, 0, 0, 0])
+                return (bx + bw // 2, by + bh // 2)
+        return None
+
+    def _resolve_spatial(self, step: dict[str, Any], bgr: np.ndarray) -> tuple[int, int] | None:
+        """Resolve a match using spatial queries like right_of, below, etc."""
+        text = step.get("text")
+        query_type = None
+        anchor_text = None
+        for k in ("right_of", "left_of", "below", "above", "near"):
+            if step.get(k):
+                query_type = k
+                anchor_text = str(step[k])
+                break
+        if not query_type or not anchor_text:
+            return None
+        anchor_candidates, _ = self._search(bgr, None, anchor_text, float(step.get("fuzzy", 0.7)), max_n=1)
+        if not anchor_candidates:
+            anchor_candidates, _ = match.locate(bgr, text=anchor_text, fuzzy=0.55, min_conf=18.0, max_n=1)
+            if not anchor_candidates:
+                raise RuntimeError(f"spatial anchor {anchor_text!r} for {query_type} not found")
+        anchor = anchor_candidates[0]
+
+        if text:
+            target_candidates, _ = self._search(bgr, None, text, float(step.get("fuzzy", 0.7)), max_n=10)
+            if not target_candidates:
+                target_candidates, _ = match.locate(bgr, text=text, fuzzy=0.55, min_conf=18.0, max_n=10)
+                if not target_candidates:
+                    raise RuntimeError(f"spatial target {text!r} not found on screen")
+        else:
+            from locater import spatial
+            rel_matches = spatial.find_relative_element(
+                bgr,
+                relation=query_type,
+                anchor_text=anchor_text,
+                target_shape=step.get("shape"),
+                target_color=step.get("color"),
+                fuzzy=float(step.get("fuzzy", 0.7)),
+            )
+            if rel_matches:
+                return rel_matches[0].center
+            raise RuntimeError(f"no element found {query_type} '{anchor_text}'")
+
+        # Rank candidates based on spatial condition
+        best = None
+        best_dist = float("inf")
+        ax, ay = anchor.center
+        for cand in target_candidates:
+            cx, cy = cand.center
+            if query_type == "right_of" and cx > ax:
+                dist = (cx - ax) ** 2 + (cy - ay) ** 2
+                if dist < best_dist:
+                    best, best_dist = cand, dist
+            elif query_type == "left_of" and cx < ax:
+                dist = (ax - cx) ** 2 + (cy - ay) ** 2
+                if dist < best_dist:
+                    best, best_dist = cand, dist
+            elif query_type == "below" and cy > ay:
+                dist = (cx - ax) ** 2 + (cy - ay) ** 2
+                if dist < best_dist:
+                    best, best_dist = cand, dist
+            elif query_type == "above" and cy < ay:
+                dist = (cx - ax) ** 2 + (ay - cy) ** 2
+                if dist < best_dist:
+                    best, best_dist = cand, dist
+            elif query_type == "near":
+                dist = (cx - ax) ** 2 + (cy - ay) ** 2
+                if dist < best_dist:
+                    best, best_dist = cand, dist
+
+        if best is not None:
+            return best.center
+        # Fallback to closest if strict alignment didn't match
+        return target_candidates[0].center
+
     def get_frame(self) -> np.ndarray:
-        raw = capture_screen()
-        bgr = _decode(raw)
+        fast_bgr = capture.capture_screen_bgr()
+        if fast_bgr is not None:
+            bgr = fast_bgr
+        else:
+            raw = capture_screen()
+            bgr = _decode(raw)
         if bgr is None:
             raise RuntimeError("Failed to capture and decode screen frame")
         self.last_frame = bgr
@@ -177,7 +270,7 @@ class FlowExecutor:
                 coarse_only=coarse_only,
                 deadline=dl,
             )
-            if not (dl is not None and not hit[0]):
+            if hit[0]:
                 self._match_cache[key] = hit
         return hit
 
@@ -252,7 +345,19 @@ class FlowExecutor:
         q_lower = q.lower()
         res: dict[str, Any] = {"target": q, "status": "ok"}
 
-        # Strategy 0: exact focus through the windowctl GNOME extension (if loaded)
+        # Strategy 0: If xdotool is available on X11, activate window directly
+        disp = os.environ.get("DISPLAY")
+        if disp and shutil.which("xdotool"):
+            r = subprocess.run(["xdotool", "search", "--name", q, "windowactivate", "--sync"], env=os.environ, capture_output=True)
+            if r.returncode == 0:
+                time.sleep(0.15)
+                res["strategy"] = "xdotool"
+                if maximize:
+                    action.press_key("super+up")
+                    time.sleep(0.15)
+                return res
+
+        # Strategy 0b: exact focus through the windowctl GNOME extension (if loaded)
         if windows.activate(q):
             time.sleep(0.2)
             res["strategy"] = "windowctl"
@@ -360,9 +465,41 @@ class FlowExecutor:
         elif act == "click":
             x = step.get("x")
             y = step.get("y")
+            el_id = step.get("id") or step.get("element")
             text = step.get("text")
             settle = float(step.get("settle", 0.15))
             button = step.get("button", "left")
+
+            # Check if element ID like E1, E5 is provided
+            if el_id and (x is None or y is None):
+                bgr = self.fresh_frame()
+                c = self._resolve_element_id(str(el_id), bgr)
+                if not c:
+                    raise RuntimeError(f"click failed: element ID {el_id!r} not found in UI tree")
+                x, y = c
+                res["clicked_id"] = el_id
+                res["target"] = [int(x), int(y)]
+
+            # Check if spatial constraints are present (below, right_of, etc.)
+            has_spatial = any(step.get(k) for k in ("right_of", "left_of", "below", "above", "near"))
+            if has_spatial and (x is None or y is None):
+                retries = int(step.get("retries", 2))
+                last_err = None
+                for attempt in range(max(1, retries + 1)):
+                    try:
+                        bgr = self.fresh_frame() if attempt == 0 else self.get_frame()
+                        c = self._resolve_spatial(step, bgr)
+                        if c:
+                            x, y = c
+                            res["target"] = [int(x), int(y)]
+                            res["resolved_by"] = "spatial"
+                            break
+                    except Exception as exc:
+                        last_err = exc
+                    if attempt < retries:
+                        time.sleep(0.15)
+                if x is None and last_err:
+                    raise last_err
 
             if x is not None and y is not None:
                 action.click(int(x), int(y), button=button)
@@ -403,8 +540,18 @@ class FlowExecutor:
             text = step.get("text", "")
             x = step.get("x")
             y = step.get("y")
+            el_id = step.get("id") or step.get("element")
             press_enter = bool(step.get("enter", False))
             verify = bool(step.get("verify", False))
+
+            if el_id and (x is None or y is None):
+                bgr = self.fresh_frame()
+                c = self._resolve_element_id(str(el_id), bgr)
+                if not c:
+                    raise RuntimeError(f"type failed: element ID {el_id!r} not found in UI tree")
+                x, y = c
+                res["target"] = [int(x), int(y)]
+                res["target_id"] = el_id
 
             into = step.get("into")
             if into and x is None:
@@ -431,39 +578,64 @@ class FlowExecutor:
                 res["pressed_enter"] = True
 
         elif act == "wait":
-            # Ultra-fast local polling loop
-            text = step.get("text")
-            timeout = float(step.get("timeout", 6.0))
-            poll_interval = float(step.get("interval", 0.15))
-            start_t = time.perf_counter()
-            found = False
+            # 1. Simple duration sleep if seconds/duration specified
+            if "seconds" in step or "duration" in step or "delay" in step:
+                dur = float(step.get("seconds") or step.get("duration") or step.get("delay", 1.0))
+                time.sleep(dur)
+                res["waited_seconds"] = dur
+            else:
+                # 2. Text or element ID wait
+                text = step.get("text")
+                el_id = step.get("id") or step.get("element")
+                if not text and not el_id:
+                    dur = float(step.get("timeout", 1.0))
+                    time.sleep(dur)
+                    res["waited_seconds"] = dur
+                else:
+                    timeout = float(step.get("timeout", 6.0))
+                    poll_interval = float(step.get("interval", 0.15))
+                    start_t = time.perf_counter()
+                    found = False
 
-            first_poll = True
-            while time.perf_counter() - start_t < timeout:
-                bgr = self.fresh_frame() if first_poll else self.get_frame()
-                first_poll = False
-                region = self._region(step, bgr, step_window)
-                matches, _ = self._search(
-                    bgr, region, text, float(step.get("fuzzy", 0.8)), max_n=1
-                )
-                if matches:
-                    found = True
-                    res["found"] = True
+                    first_poll = True
+                    while time.perf_counter() - start_t < timeout:
+                        bgr = self.fresh_frame() if first_poll else self.get_frame()
+                        first_poll = False
+                        if el_id:
+                            c = self._resolve_element_id(str(el_id), bgr)
+                            if c:
+                                found = True
+                                res["found"] = True
+                                res["target_id"] = el_id
+                                res["target"] = list(c)
+                                break
+                        elif text:
+                            region = self._region(step, bgr, step_window)
+                            matches, _ = self._search(
+                                bgr, region, text, float(step.get("fuzzy", 0.75)), max_n=1
+                            )
+                            if matches:
+                                found = True
+                                res["found"] = True
+                                res["target"] = list(matches[0].center)
+                                res["bbox"] = list(matches[0].bbox)
+                                break
+                        time.sleep(poll_interval)
+
+                    if not found:
+                        target_desc = el_id if el_id else text
+                        raise TimeoutError(f"wait timed out after {timeout}s: element {target_desc!r} not found")
                     res["wait_time_seconds"] = round(time.perf_counter() - start_t, 3)
-                    res["target"] = list(matches[0].center)
-                    res["bbox"] = list(matches[0].bbox)
-                    break
-                time.sleep(poll_interval)
-
-            if not found:
-                raise TimeoutError(f"wait timed out after {timeout}s: element {text!r} not found")
 
         elif act == "launch":
             cmd = step.get("cmd") or step.get("command")
             if not cmd:
                 raise ValueError("launch step requires 'cmd'")
-            action.launch_app(cmd)
-            res["launched"] = cmd
+            actual = action.launch_app(cmd)
+            res["launched"] = actual
+            settle = float(step.get("settle", 0.3))
+            if settle > 0:
+                time.sleep(settle)
 
         elif act in ("focus", "surface"):
             win_q = step.get("window") or step.get("target") or step.get("title") or step.get("app")
@@ -528,17 +700,43 @@ class FlowExecutor:
 
         elif act == "assert":
             text = step.get("text")
-            if not text:
-                raise ValueError("assert step requires 'text'")
-            bgr = self.fresh_frame()
-            region = self._region(step, bgr, step_window)
-            matches, _ = self._search(
-                bgr, region, text, float(step.get("fuzzy", 0.8)), max_n=1,
-            )
-            if not matches:
-                raise AssertionError(f"assert failed: text {text!r} not found on screen")
-            res["asserted_text"] = text
-            res["bbox"] = list(matches[0].bbox)
+            el_id = step.get("id") or step.get("element")
+            retries = int(step.get("retries", 2))
+
+            if not text and not el_id:
+                raise ValueError("assert step requires 'text' or 'id' (e.g. 'assert:Submit' or 'assert:E2')")
+
+            if el_id:
+                c = None
+                for attempt in range(max(1, retries + 1)):
+                    bgr = self.fresh_frame()
+                    c = self._resolve_element_id(str(el_id), bgr)
+                    if c:
+                        break
+                    if attempt < retries:
+                        time.sleep(0.15)
+                if not c:
+                    raise AssertionError(f"assert failed: element ID {el_id!r} not found in UI tree")
+                res["asserted_id"] = el_id
+                res["target"] = list(c)
+            else:
+                found_match = None
+                for attempt in range(max(1, retries + 1)):
+                    bgr = self.fresh_frame()
+                    region = self._region(step, bgr, step_window)
+                    matches, _ = self._search(
+                        bgr, region, text, float(step.get("fuzzy", 0.70)), max_n=1,
+                    )
+                    if matches:
+                        found_match = matches[0]
+                        break
+                    if attempt < retries:
+                        time.sleep(0.15)
+                if not found_match:
+                    raise AssertionError(f"assert failed: text {text!r} not found on screen")
+                res["asserted_text"] = text
+                res["bbox"] = list(found_match.bbox)
+                res["target"] = list(found_match.center)
 
         elif act == "key" or act == "hotkey":
             combo = step.get("combo") or step.get("key")
@@ -622,80 +820,192 @@ class FlowExecutor:
         }
 
 
-def parse_step_string(s: str) -> dict[str, Any]:
-    """Parse concise step format, e.g.:
+def normalize_step_dict(step: dict[str, Any]) -> dict[str, Any]:
+    """Normalize synonyms and variations in step dictionary."""
+    normalized = dict(step)
+    act = normalized.get("action", "").lower().strip()
+    if act == "surface":
+        act = "focus"
+    elif act == "run":
+        act = "launch"
+    elif act == "hotkey":
+        act = "key"
+    elif act == "open":
+        act = "nav"
+        normalized["newtab"] = True
+    normalized["action"] = act
 
-    'nav:https://example.com'
-    'click:text=Start a post,settle=0.2'
-    'type:Hello world!,enter=true'
-    'wait:text=Submit,timeout=5'
+    # Target / query normalization
+    for syn in ("target", "query", "val", "string", "contains"):
+        if syn in normalized and "text" not in normalized and "id" not in normalized:
+            v = str(normalized.pop(syn)).strip()
+            if v.upper().startswith("E") and v[1:].isdigit():
+                normalized["id"] = v.upper()
+            else:
+                normalized["text"] = v
+
+    # Element id normalization
+    for k in ("element", "el", "el_id", "element_id"):
+        if k in normalized and "id" not in normalized:
+            v = str(normalized.pop(k)).strip().upper()
+            normalized["id"] = v
+
+    # Time / delay normalization
+    for syn in ("duration", "time", "delay", "sec"):
+        if syn in normalized and "seconds" not in normalized and "timeout" not in normalized:
+            v = normalized.pop(syn)
+            try:
+                val = float(str(v).rstrip("sS"))
+                if act == "wait" and "text" not in normalized and "id" not in normalized:
+                    normalized["seconds"] = val
+                else:
+                    normalized["timeout"] = val
+            except ValueError:
+                pass
+
+    # Enter boolean
+    if "enter" in normalized:
+        ev = normalized["enter"]
+        if isinstance(ev, str):
+            normalized["enter"] = ev.lower() in ("true", "1", "yes")
+
+    # Launch cmd normalization
+    if act in ("launch", "run"):
+        for syn in ("command", "target", "app", "exe"):
+            if syn in normalized and "cmd" not in normalized:
+                normalized["cmd"] = normalized.pop(syn)
+
+    # Focus window normalization
+    if act in ("focus", "surface"):
+        for syn in ("target", "app", "title"):
+            if syn in normalized and "window" not in normalized:
+                normalized["window"] = normalized.pop(syn)
+
+    # Scroll normalization
+    if act == "scroll":
+        if "direction" in normalized:
+            d = str(normalized.pop("direction")).lower()
+            normalized["dy"] = -5 if d in ("down", "d") else 5
+        elif "dy" not in normalized and "text" in normalized:
+            t = str(normalized.pop("text")).lower()
+            if t in ("down", "d"):
+                normalized["dy"] = -5
+            elif t in ("up", "u"):
+                normalized["dy"] = 5
+            else:
+                try:
+                    normalized["dy"] = int(t)
+                except ValueError:
+                    normalized["dy"] = -5
+
+    return normalized
+
+
+def parse_step_string(s: str) -> dict[str, Any]:
+    """Parse concise step format with forgiving positional defaults.
+
+    Examples:
+      'nav:https://example.com'
+      'click:Submit' (or 'click:E2', 'click:text=Submit,settle=0.2')
+      'type:Hello world!' (or 'type:into=Search,text=Hello,enter=true')
+      'wait:2s' (or 'wait:Submit', 'wait:text=Submit,timeout=5')
+      'assert:MULTI_TASK' (or 'assert:E4', 'assert:text=Submit')
+      'scroll:down' (or 'scroll:-5')
+      'launch:terminal' (or 'launch:xterm -T MyWin')
     """
+    s = s.strip()
+    if not s:
+        return {}
     if ":" not in s:
-        return {"action": s.strip()}
+        return normalize_step_dict({"action": s.lower()})
+
     act, rest = s.split(":", 1)
     act = act.strip().lower()
+    rest = rest.strip()
     step: dict[str, Any] = {"action": act}
 
-    if act == "nav" and "=" not in rest:
-        step["url"] = rest.strip()
-        return step
+    if act == "assert":
+        if "," not in rest and not rest.startswith(("text=", "id=", "element=", "fuzzy=", "retries=", "window=")):
+            if rest.upper().startswith("E") and rest[1:].isdigit():
+                step["id"] = rest.upper()
+            else:
+                step["text"] = rest
+            return normalize_step_dict(step)
 
-    if act == "open":
-        step["action"] = "nav"
-        step["newtab"] = True
-        step["url"] = rest.strip()
-        return step
-
-    if act in ("launch", "run") and "=" not in rest:
-        step["action"] = "launch"
-        step["cmd"] = rest.strip()
-        return step
-
-    if act in ("focus", "surface"):
-        step["action"] = "focus"
-        parts = rest.split(",")
-        for p in parts:
-            if "=" in p:
-                k, v = p.split("=", 1)
-                k, v = k.strip(), v.strip()
-                if v.lower() == "true":
-                    step[k] = True
-                elif v.lower() == "false":
-                    step[k] = False
+    # If simple positional without '='
+    if "=" not in rest:
+        if act == "nav":
+            step["url"] = rest
+            return normalize_step_dict(step)
+        if act == "open":
+            step["action"] = "nav"
+            step["newtab"] = True
+            step["url"] = rest
+            return normalize_step_dict(step)
+        if act in ("launch", "run"):
+            step["action"] = "launch"
+            step["cmd"] = rest
+            return normalize_step_dict(step)
+        if act in ("focus", "surface"):
+            step["action"] = "focus"
+            step["window"] = rest
+            return normalize_step_dict(step)
+        if act in ("key", "hotkey"):
+            step["action"] = "key"
+            step["combo"] = rest
+            return normalize_step_dict(step)
+        if act == "assert":
+            if rest.upper().startswith("E") and rest[1:].isdigit():
+                step["id"] = rest.upper()
+            else:
+                step["text"] = rest
+            return normalize_step_dict(step)
+        if act == "wait":
+            r_num = rest.rstrip("sS")
+            try:
+                step["seconds"] = float(r_num)
+            except ValueError:
+                if rest.upper().startswith("E") and rest[1:].isdigit():
+                    step["id"] = rest.upper()
                 else:
-                    step[k] = v
-            elif "window" not in step:
-                step["window"] = p.strip()
-        return step
+                    step["text"] = rest
+            return normalize_step_dict(step)
+        if act == "click":
+            if rest.upper().startswith("E") and rest[1:].isdigit():
+                step["id"] = rest.upper()
+            elif "," in rest and all(part.strip().isdigit() for part in rest.split(",")):
+                coords = [int(p.strip()) for p in rest.split(",")]
+                step["x"], step["y"] = coords[0], coords[1]
+            else:
+                step["text"] = rest
+            return normalize_step_dict(step)
+        if act == "scroll":
+            if rest.lower() in ("down", "d"):
+                step["dy"] = -5
+            elif rest.lower() in ("up", "u"):
+                step["dy"] = 5
+            else:
+                try:
+                    step["dy"] = int(rest)
+                except ValueError:
+                    step["dy"] = -5
+            return normalize_step_dict(step)
+        if act == "type":
+            step["text"] = rest
+            step["enter"] = True
+            return normalize_step_dict(step)
 
-    if act in ("key", "hotkey"):
-        step["action"] = "key"
-        parts = rest.split(",")
-        for p in parts:
-            if "=" in p:
-                k, v = p.split("=", 1)
-                k, v = k.strip(), v.strip()
-                step[k] = float(v) if v.replace(".", "", 1).isdigit() else v
-            elif "combo" not in step and "key" not in step:
-                step["combo"] = p.strip()
-        return step
-
-    if act == "drag" and "->" in rest:
-        # e.g. drag:100,200->400,500
-        p1, p2 = rest.split("->", 1)
-        x1, y1 = (int(v.strip()) for v in p1.split(","))
-        x2, y2 = (int(v.strip()) for v in p2.split(","))
-        step["x1"], step["y1"], step["x2"], step["y2"] = x1, y1, x2, y2
-        return step
-
+    # Type with comma flags (e.g. type:hello,enter=true)
     if act == "type":
         text_val = rest
-        if ",enter=true" in text_val:
-            step["enter"] = True
-            text_val = text_val.replace(",enter=true", "")
-        if ",verify=true" in text_val:
-            step["verify"] = True
-            text_val = text_val.replace(",verify=true", "")
+        for flag in (",enter=true", ",enter=1", ",enter=yes"):
+            if flag in text_val.lower():
+                step["enter"] = True
+                text_val = re.sub(re.escape(flag), "", text_val, flags=re.IGNORECASE)
+        for flag in (",verify=true", ",verify=1"):
+            if flag in text_val.lower():
+                step["verify"] = True
+                text_val = re.sub(re.escape(flag), "", text_val, flags=re.IGNORECASE)
         m = re.search(r",into=([^,]+)$", text_val)
         if m:
             step["into"] = m.group(1).strip()
@@ -703,7 +1013,14 @@ def parse_step_string(s: str) -> dict[str, Any]:
         if text_val.startswith("text="):
             text_val = text_val[5:]
         step["text"] = text_val.strip()
-        return step
+        return normalize_step_dict(step)
+
+    if act == "drag" and "->" in rest:
+        p1, p2 = rest.split("->", 1)
+        x1, y1 = (int(v.strip()) for v in p1.split(","))
+        x2, y2 = (int(v.strip()) for v in p2.split(","))
+        step["x1"], step["y1"], step["x2"], step["y2"] = x1, y1, x2, y2
+        return normalize_step_dict(step)
 
     if act == "move":
         nums = []
@@ -712,22 +1029,14 @@ def parse_step_string(s: str) -> dict[str, Any]:
                 nums.append(int(p))
         if len(nums) >= 2:
             step["x"], step["y"] = nums[0], nums[1]
-        for p in rest.split(","):
-            if "=" in p:
-                k, v = p.split("=", 1)
-                k, v = k.strip(), v.strip()
-                try:
-                    step[k] = int(v)
-                except ValueError:
-                    step[k] = v
-        return step
 
     # Key-value options separated by comma
     parts = rest.split(",")
     for p in parts:
+        p_strip = p.strip()
         if "=" in p:
             k, v = p.split("=", 1)
-            k, v = k.strip(), v.strip()
+            k, v = k.strip().lower(), v.strip()
             if v.lower() == "true":
                 step[k] = True
             elif v.lower() == "false":
@@ -738,10 +1047,16 @@ def parse_step_string(s: str) -> dict[str, Any]:
                 except ValueError:
                     step[k] = v
         else:
-            # Positional fallback
-            if act in ("click", "wait", "type") and "text" not in step:
-                step["text"] = p.strip()
-    return step
+            if p_strip.upper().startswith("E") and p_strip[1:].isdigit():
+                step["id"] = p_strip.upper()
+            elif act in ("focus", "surface") and "window" not in step:
+                step["window"] = p_strip
+            elif act in ("key", "hotkey") and "combo" not in step:
+                step["combo"] = p_strip
+            elif act in ("click", "wait", "assert", "type", "right_click", "double_click", "middle_click") and "text" not in step:
+                step["text"] = p_strip
+
+    return normalize_step_dict(step)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -756,6 +1071,7 @@ def main(argv: list[str] | None = None) -> int:
         help="action step specification (e.g. 'nav:https://...', 'click:text=Post', 'type:Hello')",
     )
     parser.add_argument("--json-flow", help="JSON string or path to JSON file containing step list")
+    parser.add_argument("--stdin", action="store_true", help="read JSON step array or lines of steps from stdin")
     parser.add_argument("--window", help="default window scope (e.g. W1, W2, W3)")
     parser.add_argument("--no-dump", action="store_true", help="do not dump final screen state")
     parser.add_argument("--summary", action="store_true", help="print concise step status only")
@@ -773,12 +1089,25 @@ def main(argv: list[str] | None = None) -> int:
         if os.path.exists(raw_str):
             raw_str = open(raw_str).read()
         loaded = json.loads(raw_str)
-        steps = loaded if isinstance(loaded, list) else loaded.get("steps", [])
+        raw_steps = loaded if isinstance(loaded, list) else loaded.get("steps", [])
+        steps = [normalize_step_dict(s) if isinstance(s, dict) else parse_step_string(str(s)) for s in raw_steps]
+    elif args.stdin or (not sys.stdin.isatty() and not args.steps):
+        raw_in = sys.stdin.read().strip()
+        if raw_in:
+            try:
+                loaded = json.loads(raw_in)
+                raw_steps = loaded if isinstance(loaded, list) else loaded.get("steps", [])
+                steps = [normalize_step_dict(s) if isinstance(s, dict) else parse_step_string(str(s)) for s in raw_steps]
+            except json.JSONDecodeError:
+                for line in raw_in.splitlines():
+                    line = line.strip()
+                    if line and not line.startswith("#"):
+                        steps.append(parse_step_string(line))
     elif args.steps:
         for s in args.steps:
             steps.append(parse_step_string(s))
     else:
-        raise SystemExit("error: specify at least one --step or a --json-flow file")
+        raise SystemExit("error: specify at least one --step, --json-flow, or pipe via stdin")
 
     steps = steps[: max(0, args.max_steps)]
     post_dump = (

@@ -185,28 +185,42 @@ def shape_score(found: str, requested: str) -> float:
 
 
 def _normalize(text: str) -> str:
-    return "".join(ch for ch in text.lower() if ch.isalnum() or ch.isspace()).strip()
+    """Normalize text: treat underscores, hyphens, colons, slashes as word boundaries."""
+    clean = "".join(" " if ch in "_-:/|\\" else ch for ch in text.lower())
+    clean = "".join(ch for ch in clean if ch.isalnum() or ch.isspace())
+    return " ".join(clean.split())
 
 
 def fuzzy_score(target: str, line: str) -> float:
-    """SequenceMatcher ratio between target and line, or its best substring."""
+    """SequenceMatcher ratio between target and line, with intelligent token & substring matching."""
     t = _normalize(target)
     ln = _normalize(line)
     if not t or not ln:
         return 0.0
+
+    # Exact or substring containment
+    if t == ln:
+        return 1.0
+    if t in ln:
+        return 0.98
+    if ln in t and len(ln) >= 4:
+        return 0.90
+
     best = difflib.SequenceMatcher(None, t, ln).ratio()
     for i in range(len(ln) - len(t) + 1):
         best = max(best, difflib.SequenceMatcher(None, t, ln[i : i + len(t)]).ratio())
+
     t_tokens, l_tokens = t.split(), ln.split()
     if len(t_tokens) >= 2 and l_tokens:
-        # every word of a multi-word target must be present: a long line that
-        # merely resembles the target as a whole must not win ("Search
-        # Wikipedia" vs "Search results for ...")
         coverage = sum(
             max(difflib.SequenceMatcher(None, tt, lt).ratio() for lt in l_tokens)
             for tt in t_tokens
         ) / len(t_tokens)
-        best = min(best, coverage)
+        best = max(best, coverage)
+    elif len(t_tokens) == 1 and l_tokens:
+        token_best = max(difflib.SequenceMatcher(None, t_tokens[0], lt).ratio() for lt in l_tokens)
+        best = max(best, token_best)
+
     return best
 
 
@@ -285,9 +299,10 @@ def _ocr_text_candidates(
                 continue
             strong = strong or ratio >= 0.95
             bx, by, bw, bh = (int(round(v * scale)) for v in (bx, by, bw, bh))
+            adjusted_score = ratio * (0.6 + 0.4 * (conf / 100.0))
             out.append(
                 Candidate(
-                    score=ratio * conf / 100.0,
+                    score=adjusted_score,
                     bbox=(bx + ox, by + oy, bw, bh),
                     center=(int(round(bx + bw / 2 + ox)), int(round(by + bh / 2 + oy))),
                     confidence=conf,
@@ -407,7 +422,7 @@ def locate(
     tol: int = 40,
     fuzzy: float = 0.75,
     psm: int = 11,
-    min_conf: float = 30.0,
+    min_conf: float = 20.0,
     max_n: int | None = None,
     fast: bool = False,
     coarse_only: bool = False,

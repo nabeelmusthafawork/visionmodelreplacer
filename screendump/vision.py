@@ -149,7 +149,70 @@ def detect_desktop_partitions(bgr: np.ndarray) -> list[Region]:
     return partitions
 
 
-def detect_regions(bgr: np.ndarray, debug: dict | None = None) -> list[Region]:
+def detect_regions(bgr: np.ndarray, debug: dict | None = None, scale: float | None = None) -> list[Region]:
+    """Detect UI regions, optionally on a downscaled copy for speed.
+
+    Edge detection and dilation dominate this stage (~120 ms at 1080p), and
+    halving the linear size cuts that cost ~4x. Boxes are remapped back to full
+    resolution, so callers see the same coordinate space.
+    """
+    import os as _os
+
+    if scale is None:
+        try:
+            scale = float(_os.environ.get("VMR_VISION_SCALE", "1.0"))
+        except ValueError:
+            scale = 1.0
+    h, w = bgr.shape[:2]
+    # Debug overlays and tiny frames stay at full resolution: remapping an
+    # annotation back up would blur the very thing it exists to show.
+    if debug is not None or scale >= 0.999 or w < 320 or h < 200:
+        return _detect_full(bgr, debug)
+
+    small = cv2.resize(bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    inv = 1.0 / scale
+    out: list[Region] = []
+    for r in _detect_full(small, None):
+        out.append(
+            Region(
+                x=int(r.x * inv),
+                y=int(r.y * inv),
+                w=max(1, int(r.w * inv)),
+                h=max(1, int(r.h * inv)),
+                kind=r.kind,
+                fill_ratio=r.fill_ratio,
+                border_ratio=r.border_ratio,
+            )
+        )
+    return out
+
+
+def text_mass(bgr: np.ndarray) -> int:
+    """Approximate glyph-stroke pixel count, at full-resolution area.
+
+    The OCR pipeline only reports text it actually looked at. Comparing the
+    area it returned with how much text-like ink the frame holds shows whether
+    a pass missed the content. Glyph strokes are the connected components that
+    are small and compact, which excludes window borders and images.
+    """
+    h, w = bgr.shape[:2]
+    if w < 64 or h < 64:
+        return 0
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    small = cv2.resize(gray, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
+    grad = cv2.morphologyEx(small, cv2.MORPH_GRADIENT, np.ones((2, 2), np.uint8))
+    mask = (grad > 30).astype(np.uint8)
+    n, _labels, stats, _centroids = cv2.connectedComponentsWithStats(mask, 8, cv2.CC_STAT_AREA)
+    if n <= 1:
+        return 0
+    area = stats[1:, cv2.CC_STAT_AREA]
+    bw = stats[1:, cv2.CC_STAT_WIDTH]
+    bh = stats[1:, cv2.CC_STAT_HEIGHT]
+    glyph = (area >= 4) & (area <= 200) & (bh <= 18) & (bw <= 30)
+    return int(area[glyph].sum()) * 4  # undo the half-scale area
+
+
+def _detect_full(bgr: np.ndarray, debug: dict | None = None) -> list[Region]:
     """Detect rectangular UI regions (windows, cards, buttons, inputs...).
 
     Strategy:

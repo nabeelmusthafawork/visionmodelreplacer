@@ -187,6 +187,10 @@ def main(argv: list[str] | None = None) -> int:
         metavar="ID_OR_NAME",
         help="scope dump to a specific window by ID (W1, W2) or title (Terminal, Browser)",
     )
+    parser.add_argument(
+        "--area",
+        help="scope dump to area: top, bottom, left, right, top-left, center, or x1:y1:x2:y2",
+    )
     parser.add_argument("--click", nargs=2, type=int, metavar=("X", "Y"), help="click coordinates before dumping")
     parser.add_argument("--double-click", nargs=2, type=int, metavar=("X", "Y"), help="double click coordinates before dumping")
     parser.add_argument("--button", default="left", choices=["left", "right", "middle"], help="mouse button (default: left)")
@@ -248,6 +252,7 @@ def main(argv: list[str] | None = None) -> int:
             "targeted": args.targeted,
             "mode": args.mode,
             "window": args.window,
+            "area": args.area,
             "json": args.json,
             "ascii": args.ascii,
             "psm": args.psm,
@@ -268,12 +273,17 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.image:
         data = Path(args.image).read_bytes()
+        bgr = _decode(data)
     else:
-        try:
-            data = capture.capture_screen()
-        except capture.CaptureError as exc:
-            raise SystemExit(f"error: {exc}")
-    bgr = _decode(data)
+        fast_bgr = capture.capture_screen_bgr()
+        if fast_bgr is not None:
+            bgr = fast_bgr
+        else:
+            try:
+                data = capture.capture_screen()
+            except capture.CaptureError as exc:
+                raise SystemExit(f"error: {exc}")
+            bgr = _decode(data)
     if bgr is None:
         raise SystemExit(f"error: could not decode image: {args.image}")
     img_h, img_w = bgr.shape[:2]
@@ -288,6 +298,7 @@ def main(argv: list[str] | None = None) -> int:
         targeted=args.targeted,
         mode=args.mode,
         window=args.window,
+        area=args.area,
         ascii_chars=args.ascii,
         psm=args.psm,
         min_conf=args.min_conf,

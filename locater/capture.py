@@ -42,6 +42,11 @@ def _run(cmd: list[str], timeout: float = 15) -> bytes:
 def _capture_file(cmd: list[str]) -> bytes:
     with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
         path = f.name
+    # Remove the placeholder file first so tools like scrot do not divert to _000.png
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
     try:
         proc = subprocess.run(
             [part.replace("{out}", path) for part in cmd],
@@ -54,25 +59,49 @@ def _capture_file(cmd: list[str]) -> bytes:
                 f"{cmd[0]} failed ({proc.returncode}): "
                 + proc.stderr.decode("utf-8", "replace")[:300]
             )
-        data = Path(path).read_bytes()
+        # Check target path, or fallback to _000.png if tool appended a suffix
+        target = Path(path)
+        if not target.exists() or target.stat().st_size == 0:
+            alt = Path(path.replace(".png", "_000.png"))
+            if alt.exists() and alt.stat().st_size > 0:
+                target = alt
+        data = target.read_bytes()
         if not data:
             raise RuntimeError(f"{cmd[0]} produced empty output")
         return data
     finally:
         Path(path).unlink(missing_ok=True)
+        Path(path.replace(".png", "_000.png")).unlink(missing_ok=True)
 
 
 def capture_screen() -> bytes:
-    """Capture the whole display as PNG bytes.
+    """Capture the whole display as PNG bytes with resilient fallback.
 
     Raises RuntimeError if no capture tool works.
     """
+    try:
+        from screendump import capture as _sd_capture
+        return _sd_capture.capture_screen()
+    except Exception:
+        pass
+
     cmd = os.environ.get("SCREENDUMP_CAPTURE_CMD")
     if cmd:
         try:
             return _capture_file(shlex.split(cmd))
-        except RuntimeError as exc:
-            raise RuntimeError(f"SCREENDUMP_CAPTURE_CMD failed: {exc}")
+        except (RuntimeError, subprocess.TimeoutExpired):
+            # Fall through to fallback capture mechanisms instead of crashing
+            pass
+
+    # Direct memory pipe via ImageMagick import on X11 if available (fastest, no temp file)
+    if shutil.which("import") and os.environ.get("DISPLAY"):
+        try:
+            data = _run(["import", "-window", "root", "png:-"], timeout=5)
+            if data and data.startswith(b"\x89PNG"):
+                return data
+        except (RuntimeError, subprocess.TimeoutExpired):
+            pass
+
     for name, template in _FILE_TOOLS.items():
         if not shutil.which(name):
             continue

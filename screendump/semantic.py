@@ -133,18 +133,27 @@ def to_dict(roots: list[Element], img_w: int, img_h: int) -> dict:
             "title": r.title or "",
             "type": r.ui_type or r.kind,
             "bbox": [r.x, r.y, r.w, r.h],
+            "center": [r.x + r.w // 2, r.y + r.h // 2],
             "elements": [
-                _element_dict(e) for e in flatten([r]) if e.kind not in _CONTAINER_KINDS
+                _element_dict(e, idx=j + 1, win_id=r.window_id or f"W{i + 1}")
+                for j, e in enumerate(flatten([r]))
+                if e.kind not in _CONTAINER_KINDS
             ],
         }
         for i, r in enumerate(roots)
         if r.kind == "window"
     ]
+    leaf_elements = []
+    idx = 1
+    for e in all_elements:
+        if e.kind not in _CONTAINER_KINDS:
+            leaf_elements.append(_element_dict(e, idx=idx))
+            idx += 1
     return {
         "screen": {"width": img_w, "height": img_h},
         "windows": windows,
         "regions": [_region_dict(r) for r in roots],
-        "elements": [_element_dict(e) for e in all_elements if e.kind not in _CONTAINER_KINDS],
+        "elements": leaf_elements,
     }
 
 
@@ -152,6 +161,7 @@ def _region_dict(el: Element) -> dict:
     return {
         "type": el.ui_type or el.kind,
         "bbox": [el.x, el.y, el.w, el.h],
+        "center": [el.x + el.w // 2, el.y + el.h // 2],
         "title": el.title or "",
         "elements": [
             _element_dict(c) for c in el.children if c.kind not in _CONTAINER_KINDS
@@ -162,10 +172,17 @@ def _region_dict(el: Element) -> dict:
     }
 
 
-def _element_dict(el: Element) -> dict:
-    return {
+def _element_dict(el: Element, idx: int | None = None, win_id: str | None = None) -> dict:
+    res = {
+        "id": f"E{idx}" if idx is not None else None,
         "type": el.ui_type or el.kind,
         "text": el.text,
         "bbox": [el.x, el.y, el.w, el.h],
+        "center": [el.x + el.w // 2, el.y + el.h // 2],
         "confidence": el.confidence,
     }
+    if win_id is not None:
+        res["window"] = win_id
+    if res["id"] is None:
+        res.pop("id")
+    return res

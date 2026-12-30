@@ -101,6 +101,25 @@ def _tesseract_cmd(png_bytes: bytes, extra_args: Iterable[str]) -> bytes:
 os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 
 
+def _normalize_polarity(img: np.ndarray, tile: int = 48) -> np.ndarray:
+    """Flip dark tiles to light so tesseract always reads dark-on-light.
+
+    Screenshots mix polarities (light panel next to a dark terminal). Deciding
+    once per image loses one half; deciding per tile keeps both.
+    """
+    h, w = img.shape[:2]
+    if h < tile or w < tile:
+        return 255 - img if float(img.mean()) < 128 else img
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    small = cv2.resize(gray, (max(1, w // tile), max(1, h // tile)), interpolation=cv2.INTER_AREA)
+    mask = cv2.resize((small < 128).astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST)
+    if not mask.any():
+        return img
+    if mask.all():
+        return 255 - img
+    return np.where(mask[..., None] == 1, 255 - img, img) if img.ndim == 3 else np.where(mask == 1, 255 - img, img)
+
+
 class _NativeTesseract:
     """Warm in-process tesseract via libtesseract's C API (ctypes).
 
@@ -160,13 +179,14 @@ class _NativeTesseract:
             self.handle = None
 
     def words(self, bgr, psm: int) -> list[tuple[str, float, int, int, int, int]]:
-        # Dark themes (white text) are flipped once here so tesseract reads
-        # dark-on-light directly instead of retrying with an inverted image.
+        # Normalise polarity per tile, not per image: a screenshot can mix a
+        # light panel and a dark terminal. A single global flip (mean < 128)
+        # loses every word in whichever half has the opposite polarity.
         if bgr.ndim == 2:
-            src = 255 - bgr if bgr.mean() < 128 else bgr
+            src = _normalize_polarity(bgr)
             rgb = np.ascontiguousarray(cv2.cvtColor(src, cv2.COLOR_GRAY2RGB))
         else:
-            src = 255 - bgr if bgr.mean() < 128 else bgr
+            src = _normalize_polarity(bgr)
             rgb = np.ascontiguousarray(cv2.cvtColor(src, cv2.COLOR_BGR2RGB))
         h, w = rgb.shape[:2]
         out = []
@@ -211,7 +231,7 @@ _band_cache: OrderedDict = OrderedDict()
 _cache_lock = threading.Lock()
 _CACHE_SIZE = 64
 
-_MAX_BANDS = max(1, min(4, os.cpu_count() or 1))
+_MAX_BANDS = max(1, min(int(os.environ.get("VMR_OCR_BANDS", os.cpu_count() or 1)), 4))
 _BAND_OVERLAP = 40  # px shared between neighbouring bands so no word is cut
 _MIN_BAND_PIXELS = 400_000  # smaller images are not worth splitting
 
@@ -339,14 +359,29 @@ def _normalize(text: str) -> str:
     return " ".join("".join(out).split())
 
 
-def ocr_words(image, psm: int = 11, min_conf: float = 30.0) -> list[Word]:
+def _trim_memory() -> None:
+    """Return freed tesseract/OpenCV arenas to the OS (glibc only, best effort)."""
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        return
+
+
+def ocr_words(image, psm: int = 11, min_conf: float = 30.0, deadline: float | None = None) -> list[Word]:
     """Run tesseract with TSV output; return word-level results with geometry.
 
     ``image`` is a BGR ndarray (fast, in-process) or encoded PNG bytes.
+    With ``deadline`` (perf_counter value), bands that have not started yet are
+    skipped so a slow frame degrades to partial text instead of breaking the
+    latency budget.
     """
     if _get_native(0) is not None:
-        batches = sorted(ocr_word_batches(image, psm, min_conf), key=lambda b: b[0])
-        return [wd for _, words in batches for wd in words]
+        batches = sorted(
+            ocr_word_batches(image, psm, min_conf, deadline=deadline), key=lambda b: b[0]
+        )
+        words = [wd for _, band_words in batches for wd in band_words]
+        _trim_memory()
+        return words
 
     if not isinstance(image, (bytes, bytearray)):
         image = cv2.imencode(".png", image)[1].tobytes()

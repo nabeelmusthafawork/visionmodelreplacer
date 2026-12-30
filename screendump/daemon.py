@@ -70,6 +70,24 @@ class VisionDaemon:
 
         print(f"visiond: listening on {self.socket_path}")
 
+        # Warm the heavy paths (cv2/numpy import, tesseract engine pool, diff
+        # helpers) while the socket already answers ping. Otherwise the first
+        # real request pays 5-7 s of import + engine init.
+        import threading as _threading
+
+        def _prewarm() -> None:
+            try:
+                from screendump import ocr as _ocr
+
+                _ocr._ensure_pool(_ocr._MAX_BANDS)
+                _ocr._trim_memory()
+                import screendump.diff  # noqa: F401  (used by dirty_rects)
+                from screendump import targeted_ocr  # noqa: F401
+            except Exception:
+                pass
+
+        _threading.Thread(target=_prewarm, name="prewarm", daemon=True).start()
+
         while self.running:
             try:
                 conn, _ = self.sock.accept()
@@ -122,8 +140,31 @@ class VisionDaemon:
             return {"ok": True, "time": time.time()}
 
         if cmd == "dump":
-            raw = capture.capture_screen()
-            bgr = _decode(raw)
+            profile = bool(req.get("profile"))
+            t_start = time.perf_counter()
+            # Callers that already asked for dirty_rects have a fresh frame in
+            # hand; reusing it skips capture + PNG decode (~0.3-0.5 s) at the
+            # cost of ignoring changes made since that call.
+            bgr = None
+            reused = False
+            if req.get("reuse_frame"):
+                last = getattr(self, "_last_bgr", None)
+                stamp = getattr(self, "_last_bgr_at", 0.0)
+                if last is not None and (time.time() - stamp) < 3.0:
+                    bgr = last
+                    reused = True
+            if bgr is None:
+                fast_bgr = capture.capture_screen_bgr()
+                if fast_bgr is not None:
+                    bgr = fast_bgr
+                    t_cap = t_dec = time.perf_counter()
+                else:
+                    raw = capture.capture_screen()
+                    t_cap = time.perf_counter()
+                    bgr = _decode(raw)
+                    t_dec = time.perf_counter()
+            else:
+                t_cap = t_dec = time.perf_counter()
             if bgr is None:
                 return {"ok": False, "error": "failed to decode screenshot"}
             is_json = req.get("json", False)
@@ -131,6 +172,7 @@ class VisionDaemon:
             targeted = req.get("targeted", False)
             mode = req.get("mode")
             window = req.get("window")
+            area = req.get("area")
             ascii_chars = req.get("ascii", False)
             psm = req.get("psm", 11)
             min_conf = req.get("min_conf", 30.0)
@@ -145,6 +187,7 @@ class VisionDaemon:
             else:
                 os.environ.pop("VMR_ULTRA", None)
             try:
+                dbg = {} if profile else None
                 res = dump.dump_image(
                     bgr,
                     is_json=is_json,
@@ -152,9 +195,12 @@ class VisionDaemon:
                     targeted=targeted,
                     mode=mode,
                     window=window,
+                    area=area,
                     ascii_chars=ascii_chars,
                     psm=psm,
                     min_conf=min_conf,
+                    debug=dbg,
+                    budget_ms=req.get("budget_ms"),
                 )
             finally:
                 for key, prev in (("VMR_TINY", prev_tiny), ("VMR_ULTRA", prev_ultra)):
@@ -162,6 +208,21 @@ class VisionDaemon:
                         os.environ.pop(key, None)
                     else:
                         os.environ[key] = prev
+            self._last_bgr = bgr
+            self._last_bgr_at = time.time()
+            if profile:
+                stages = dict(dbg or {})
+                stages.pop("regions", None)
+                stages.pop("annotated", None)
+                stage_t = stages.pop("timings", {}) or {}
+                out = {
+                    "capture_ms": round((t_cap - t_start) * 1000, 1),
+                    "decode_ms": round((t_dec - t_cap) * 1000, 1),
+                    "reused_frame": reused,
+                    "total_ms": round((time.perf_counter() - t_start) * 1000, 1),
+                }
+                out.update(stage_t)
+                return {"ok": True, "result": res, "profile": out}
             return {"ok": True, "result": res}
 
         if cmd == "flow":
@@ -320,6 +381,7 @@ class VisionDaemon:
                 return {"ok": False, "error": "failed to decode screenshot"}
             last = getattr(self, "_last_bgr", None)
             self._last_bgr = bgr
+            self._last_bgr_at = time.time()
             if last is None or last.shape != bgr.shape:
                 return {"ok": True, "dirty_rects": []}
             rects = find_dirty_rects(last, bgr, min_area=req.get("min_area", 100))

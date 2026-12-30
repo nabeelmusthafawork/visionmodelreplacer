@@ -127,6 +127,12 @@ def main(argv: list[str] | None = None) -> int:
             print(out_str)
         return 0 if res["ok"] else 1
 
+    import os
+    if args.image and not os.path.exists(args.image):
+        if not args.text:
+            args.text = args.image
+        args.image = None
+
     if args.image and args.screenshot:
         raise SystemExit("error: image and --screenshot are mutually exclusive")
     if not (
@@ -202,10 +208,15 @@ def main(argv: list[str] | None = None) -> int:
         if bgr is None:
             raise SystemExit(f"error: could not decode image: {args.image}")
     else:
-        try:
-            bgr = _decode(capture_screen())
-        except RuntimeError as exc:
-            raise SystemExit(f"error: screen capture failed: {exc}")
+        from screendump import capture
+        fast_bgr = capture.capture_screen_bgr()
+        if fast_bgr is not None:
+            bgr = fast_bgr
+        else:
+            try:
+                bgr = _decode(capture_screen())
+            except RuntimeError as exc:
+                raise SystemExit(f"error: screen capture failed: {exc}")
         if bgr is None:
             raise SystemExit("error: screen capture produced an undecodable image")
     img_h, img_w = bgr.shape[:2]
